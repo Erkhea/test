@@ -2,6 +2,7 @@
 #include "cg.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,8 @@
 #define WAYPOINTS ((int)(sizeof track_waypoints / sizeof *track_waypoints))
 #define NODES (WAYPOINTS * SUB)
 #define GATE_COUNT 5
+#define SAVE_NAME "RACER.SAV"
+#define FLASH_MS 3000
 #define NEAR_FP (24 * FIX_ONE)
 #define DEPTH_K (6000 * FIX_ONE)
 #define FOCAL 240
@@ -69,6 +72,11 @@ typedef struct {
 typedef struct { int32_t r, f; } cpoint_t;
 typedef struct { cpoint_t c; int32_t nr, nf; } cnode_t;
 typedef struct { int32_t x, y, sin, cos; } camera_t;
+typedef struct {
+    uint32_t lap, last, best;    /* ms; 0 = no time yet */
+    int flash;
+    bool running, record;
+} laptimer_t;
 typedef enum { SURFACE_ASPHALT, SURFACE_KERB, SURFACE_GRASS } surface_t;
 
 static track_waypoint_t const track_waypoints[] = {
@@ -796,7 +804,8 @@ static surface_t find_surface(int32_t x_fp, int32_t y_fp)
     return lateral <= ROAD_HALF_WIDTH * FIX_ONE ? SURFACE_KERB : SURFACE_GRASS;
 }
 
-static void update_checkpoints(int32_t px, int32_t py, int32_t x, int32_t y,
+/* if a lap ended: how much of this frame (0..256) came before the line */
+static int update_checkpoints(int32_t px, int32_t py, int32_t x, int32_t y,
     int *next_gate, int *laps)
 {
     node_t const *n = &nodes[gate_node[*next_gate]];
@@ -805,15 +814,19 @@ static void update_checkpoints(int32_t px, int32_t py, int32_t x, int32_t y,
     int32_t before = (bx * n->tx + by * n->ty) / FIX_ONE;
     int32_t after = (ax * n->tx + ay * n->ty) / FIX_ONE;
     if(before > 0 || after < 0 || before == after)
-        return;
+        return -1;
     int32_t bl = (bx * n->ty - by * n->tx) / FIX_ONE;
     int32_t al = (ax * n->ty - ay * n->tx) / FIX_ONE;
     int32_t at = bl + (int32_t)((int64_t)(al - bl) * -before / (after - before));
     if(abs(at) > (ROAD_HALF_WIDTH + 4) * FIX_ONE)
-        return;
-    if(*next_gate == 0)
+        return -1;
+    int split = -1;
+    if(*next_gate == 0) {
         (*laps)++;
+        split = (int64_t)-before * 256 / (after - before);
+    }
     *next_gate = (*next_gate + 1) % GATE_COUNT;
+    return split;
 }
 
 static int32_t tree_penetration(int32_t x, int32_t y, int sin_h, int cos_h)
@@ -867,6 +880,29 @@ static void draw_car(void)
     dline(149, 217, 247, 217, CAR_METAL);
 }
 
+static void format_time(char *out, int size, uint32_t ms)
+{
+    snprintf(out, size, "%d:%02d.%02d", (int)(ms / 60000),
+        (int)(ms / 1000 % 60), (int)(ms / 10 % 100));
+}
+
+static void draw_times(laptimer_t const *t)
+{
+    int const ink = C_RGB(2, 8, 13);    /* readable on sky and cloud */
+    char now[16], last[16] = "--:--.--", best[16] = "--:--.--";
+    format_time(now, sizeof now, t->lap);
+    if(t->last)
+        format_time(last, sizeof last, t->last);
+    if(t->best)
+        format_time(best, sizeof best, t->best);
+    text(6, 17, ink, &font_s, "TIME %s", now);
+    text_right(DWIDTH - 6, 17, ink, &font_s, "BEST %s", best);
+    if(t->flash > 0 && t->record)
+        text_center(CX, 17, KERB_RED, &font_s, "NEW BEST %s", last);
+    else
+        text_center(CX, 17, ink, &font_s, "LAST %s", last);
+}
+
 static void draw_hud(int speed, int laps, int next_gate, surface_t surface, int fps)
 {
     static char const *const names[] = { "ASPHALT", "KERB", "GRASS" };
@@ -894,6 +930,14 @@ int main(void)
     }
     init_tree_row(-1, 9 * FIX_ONE, 0x92d68ca2u);
     init_tree_row(1, 18 * FIX_ONE, 0x4b1d5a37u);
+
+    /* best lap: read once now, written once on the way out */
+    laptimer_t timer = { 0 };
+    uint32_t stored = 0;
+    if(save_read(SAVE_NAME, &stored, sizeof stored) == sizeof stored)
+        timer.best = stored;
+    else
+        stored = 0;
 
     nearest_index = gate_node[0];
     int32_t car_x = nodes[nearest_index].x_fp;
@@ -965,6 +1009,13 @@ int main(void)
             speed = approach_zero(speed, fast * 4 * ms / 100000);
         }
 
+        /* the clock starts when the car first moves */
+        if(speed)
+            timer.running = true;
+        if(timer.running)
+            timer.lap += ms;
+        timer.flash -= ms;
+
         int sin_car = sin_q8(heading), cos_car = cos_q8(heading);
         int32_t travel = speed * ms / 1000;
         int32_t px = car_x, py = car_y;
@@ -983,7 +1034,16 @@ int main(void)
                 speed = 0;
         }
         surface = find_surface(car_x, car_y);
-        update_checkpoints(px, py, car_x, car_y, &next_gate, &laps);
+        int split = update_checkpoints(px, py, car_x, car_y, &next_gate, &laps);
+        if(split >= 0) {
+            uint32_t over = ms * (256 - split) / 256;   /* belongs to the new lap */
+            timer.last = timer.lap - over;
+            timer.lap = over;
+            timer.record = !timer.best || timer.last < timer.best;
+            if(timer.record)
+                timer.best = timer.last;
+            timer.flash = FLASH_MS;
+        }
 
         int32_t turn = wrap_heading(heading - cam_heading + 180 * FIX_ONE)
             - 180 * FIX_ONE;
@@ -999,6 +1059,7 @@ int main(void)
         draw_trees(&cam);
         draw_car();
         draw_hud(speed, laps, next_gate, surface, fps);
+        draw_times(&timer);
         dupdate();
 
         /* cap the frame rate without adding a fixed delay to slow frames */
@@ -1006,6 +1067,8 @@ int main(void)
         cg_sleep_ms(spent < FRAME_MS - 1 ? FRAME_MS - spent : 1);
     }
 
+    if(timer.best != stored)
+        save_write(SAVE_NAME, &timer.best, sizeof timer.best);
     cg_quit();
     return 0;
 }
