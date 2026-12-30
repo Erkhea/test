@@ -2,35 +2,49 @@
 #include "menu.h"
 #include "physics.h"
 #include "renderer.h"
-#include "screen_receiver.h"
 #include "track.h"
 
 #include <stdint.h>
 
+typedef struct {
+    uint32_t best_time;
+    uint32_t cpu_boost;
+} save_data_t;
+
+static void set_cpu_boost(bool enabled)
+{
+    cg_clock_mode(enabled ? CG_CLOCK_FAST : CG_CLOCK_NORMAL);
+}
+
 int main(void)
 {
-    cg_remote = false;
     if(!cg_init())
         return 1;
 
+    save_data_t saved = { .best_time = 0, .cpu_boost = 1 };
+    int saved_size = save_read(SAVE_NAME, &saved, sizeof saved);
+    if(saved_size < (int)sizeof saved.best_time)
+        saved.best_time = 0;
+    if(saved_size < (int)sizeof saved || saved.cpu_boost > 1)
+        saved.cpu_boost = 1;
+    uint32_t stored_best_time = saved.best_time;
+    uint32_t stored_cpu_boost = saved.cpu_boost;
+    bool cpu_boost = saved.cpu_boost != 0;
+    set_cpu_boost(cpu_boost);
+
     track_init();
     if(!track_init_trees() || !renderer_init()) {
+        set_cpu_boost(false);
         cg_quit();
         return 1;
     }
     track_generate_trees();
 
-    uint32_t stored = 0;
-    if(save_read(SAVE_NAME, &stored, sizeof stored) != sizeof stored)
-        stored = 0;
-    uint32_t best_time = stored;
-    if(!screen_receiver_init())
-        ui_message("Screen Receiver", "Streaming unavailable");
-
+    uint32_t best_time = stored_best_time;
     game_state_t game;
     physics_init(&game, best_time);
     menu_state_t menu;
-    menu_init(&menu);
+    menu_init(&menu, cpu_boost);
 
     int frames = 0, fps = 0;
     uint32_t previous_ms = cg_ms(), fps_ms = 0;
@@ -73,6 +87,10 @@ int main(void)
         }
         else {
             menu_update(&menu);
+            if(menu.cpu_boost != cpu_boost) {
+                cpu_boost = menu.cpu_boost;
+                set_cpu_boost(cpu_boost);
+            }
             if(menu.state == STATE_PLAYING) {
                 physics_init(&game, best_time);
             }
@@ -91,15 +109,19 @@ int main(void)
             changed = menu_draw(&menu, &game);
         if(changed)
             dupdate();
-        screen_receiver_tick();
 
         uint32_t spent = cg_ms() - now;
         cg_sleep_ms(spent < FRAME_MS - 1 ? FRAME_MS - spent : 1);
     }
 
-    screen_receiver_shutdown();
-    if(best_time != stored)
-        save_write(SAVE_NAME, &best_time, sizeof best_time);
+    if(best_time != stored_best_time || (uint32_t)cpu_boost != stored_cpu_boost) {
+        save_data_t updated = {
+            .best_time = best_time,
+            .cpu_boost = cpu_boost ? 1 : 0,
+        };
+        save_write(SAVE_NAME, &updated, sizeof updated);
+    }
+    set_cpu_boost(false);
     cg_quit();
     return 0;
 }

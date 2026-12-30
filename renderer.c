@@ -764,6 +764,16 @@ static uint16_t sunset_sky_color(int distance)
     return colors[distance];
 }
 
+static uint16_t sunset_sea_color(int distance)
+{
+    if(distance > 16)
+        distance = 16;
+    int red = 31 + (4 - 31) * distance / 16;
+    int green = 27 + (11 - 27) * distance / 16;
+    int blue = 14 + (18 - 14) * distance / 16;
+    return C_RGB(red, green, blue);
+}
+
 static void draw_cloud_ellipse(int x, int y, int rx, int ry, uint16_t color)
 {
     for(int dy = -ry; dy <= ry; dy++) {
@@ -774,17 +784,10 @@ static void draw_cloud_ellipse(int x, int y, int rx, int ry, uint16_t color)
 
 static void draw_sky_and_sea(int horizon)
 {
-    int step = view_bank ? 33 : DWIDTH;
-    for(int x = 0; x < DWIDTH; x += step) {
-        int x2 = (x + step < DWIDTH ? x + step : DWIDTH) - 1;
-        int line = horizon + bank_shift((x + x2) / 2);
-        line = line < 0 ? 0 : line > DHEIGHT ? DHEIGHT : line;
-        for(int y = 0; y < line; y++)
-            hspan(y, x, x2, sunset_sky_color(line - y));
-        for(int y = line; y < DHEIGHT; y++)
-            hspan(y, x, x2, y < line + 3 ? C_RGB(27,14,12)
-                : y < line + 10 ? C_RGB(10,10,17) : C_RGB(4,11,18));
-    }
+    for(int y = 0; y < horizon; y++)
+        hspan(y, 0, DWIDTH - 1, sunset_sky_color(horizon - y));
+    for(int y = horizon; y < DHEIGHT; y++)
+        hspan(y, 0, DWIDTH - 1, sunset_sea_color(y - horizon));
 }
 
 static void draw_sunset(int horizon, int32_t heading)
@@ -792,7 +795,7 @@ static void draw_sunset(int horizon, int32_t heading)
     draw_sky_and_sea(horizon);
 
     /* Continue the sky's sunset palette smoothly through the sun. */
-    int sx = far_x(SUN_HEADING, heading), sy = horizon + bank_shift(sx) - 8;
+    int sx = far_x(SUN_HEADING, heading), sy = horizon - 8;
     for(int dy = -24; dy <= 7; dy++) {
         int half = track_isqrt(24 * 24 - dy * dy);
         int distance = 3 + (dy + 24) * 15 / 31;
@@ -811,7 +814,7 @@ static void draw_sunset(int horizon, int32_t heading)
     };
     for(int i = 0; i < 8; i++) {
         int x = far_x(clouds[i][0] * FIX_ONE, heading), w = clouds[i][2];
-        int y = horizon + bank_shift(x) - clouds[i][1];
+        int y = horizon - clouds[i][1];
         int ry = 3 + w / 18;
         draw_cloud_ellipse(x, y + 2, w / 2 + 2, ry, C_RGB(27,24,22));
         draw_cloud_ellipse(x, y, w / 2, ry, C_RGB(31,29,26));
