@@ -52,6 +52,7 @@ int main(void)
 
     while(running) {
         keys_update();
+        cg_clock_work();
         uint32_t now = cg_ms();
         uint32_t dt = now - previous_ms;
         previous_ms = now;
